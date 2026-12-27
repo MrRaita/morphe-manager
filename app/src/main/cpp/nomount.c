@@ -4,7 +4,10 @@
 // arguments and output. The driver takes a page of commands through the payload of a key that is
 // never created, a format that has not changed since protocol 22, the first with UID scoped rules.
 //
-// See https://github.com/maxsteeel/nomount
+// Hybrid Mount's driver is a fork of NoMount's from before those scopes, and the one used where there
+// is no NoMount. It takes the same rules here, see addHybridRule.
+//
+// See https://github.com/maxsteeel/nomount and https://github.com/Hybrid-Mount/meta-hybrid_mount
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -12,17 +15,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#define KEY_TYPE "nomount"
 #define KEY_DESCRIPTION "trigger"
-#define MAGIC 0x4E4F4D4F554E54ULL
 #define PAGE_BYTES 4096
 // Where the driver leaves the cursor once the whole list was read
 #define LIST_END UINT32_MAX
 
 #define EXIT_USAGE 2
+
+struct driver {
+    const char *keyType;
+    uint64_t magic;
+};
+
+static const struct driver NOMOUNT = {"nomount", 0x4E4F4D4F554E54ULL};
+static const struct driver HYBRID_MOUNT = {"hybridmount", 0x4859425249444D4FULL};
+
+// The only protocol of Hybrid Mount so far, and the NoMount one whose rules it is made to take
+#define HYBRID_PROTOCOL "hm1"
+#define HYBRID_NOMOUNT_PROTOCOL 22
 
 enum {
     COMMAND_VERSION = 1,
@@ -66,17 +81,34 @@ struct deleteHeader {
     uint16_t virtualLength;
 } __attribute__((packed));
 
+// A Hybrid Mount rule is for every UID, or for a single one that then ignores the rule for every UID
+struct hybridRuleHeader {
+    uint32_t flags;
+    uint32_t uid;
+    uint16_t virtualLength;
+    uint16_t realLength;
+} __attribute__((packed));
+
+struct hybridDeleteHeader {
+    uint32_t uid;
+    uint16_t virtualLength;
+} __attribute__((packed));
+
+#define EVERY_UID 0
+
+static const struct driver *driver = &NOMOUNT;
+
 // The driver rejects a payload that crosses a page
 static struct payload payload __attribute__((aligned(PAGE_BYTES)));
 
 // Runs command on the data in the payload and returns 0 or a negative errno. The driver answers
 // in the payload and fails the system call either way, so the status tells whether it is there
 static int run(uint32_t command) {
-    payload.magic = MAGIC;
+    payload.magic = driver->magic;
     payload.command = command;
     payload.status = INT_MIN;
     const uintptr_t address = (uintptr_t) &payload;
-    const long result = syscall(SYS_add_key, KEY_TYPE, KEY_DESCRIPTION, &address, sizeof(address), -1);
+    const long result = syscall(SYS_add_key, driver->keyType, KEY_DESCRIPTION, &address, sizeof(address), -1);
     if (payload.status != INT_MIN) return payload.status;
     return result < 0 ? -errno : -EIO;
 }
@@ -87,6 +119,11 @@ static int report(int status) {
     return EXIT_FAILURE;
 }
 
+static void clearData(void) {
+    payload.cursor = 0;
+    payload.size = 0;
+}
+
 static bool append(const void *bytes, size_t length) {
     if (length > sizeof(payload.data) - payload.size) return false;
     memcpy(payload.data + payload.size, bytes, length);
@@ -94,19 +131,123 @@ static bool append(const void *bytes, size_t length) {
     return true;
 }
 
-static int printVersion(void) {
+// Leaves the version of the driver in the payload
+static int readVersion(void) {
+    clearData();
     const int status = run(COMMAND_VERSION);
-    if (status != 0) return report(status);
-    if (payload.size > sizeof(payload.data)) return report(-EPROTO);
-    printf("%.*s\n", (int) payload.size, payload.data);
+    if (status != 0) return status;
+    return payload.size > sizeof(payload.data) ? -EPROTO : 0;
+}
+
+// Picks the driver that is loaded. Hybrid Mount leaves its own out where there is a NoMount
+static int findDriver(void) {
+    driver = &NOMOUNT;
+    const int status = readVersion();
+    if (status == 0) return 0;
+    driver = &HYBRID_MOUNT;
+    if (readVersion() != 0) return status;
+    const size_t length = strlen(HYBRID_PROTOCOL);
+    return payload.size == length && memcmp(payload.data, HYBRID_PROTOCOL, length) == 0 ? 0 : -EPROTO;
+}
+
+static int printVersion(void) {
+    if (driver == &HYBRID_MOUNT) printf("%d (", HYBRID_NOMOUNT_PROTOCOL);
+    printf("%.*s", (int) payload.size, payload.data);
+    printf(driver == &HYBRID_MOUNT ? ")\n" : "\n");
     return EXIT_SUCCESS;
 }
 
+static int putHybridRule(uint32_t uid, const char *virtualPath, const char *realPath) {
+    const size_t virtualLength = strlen(virtualPath), realLength = strlen(realPath);
+    const struct hybridRuleHeader header = {
+            .uid = uid, .virtualLength = virtualLength, .realLength = realLength
+    };
+    clearData();
+    if (!append(&header, sizeof(header)) || !append(virtualPath, virtualLength) ||
+        !append(realPath, realLength)) {
+        return -ENAMETOOLONG;
+    }
+    return run(COMMAND_ADD_RULE);
+}
+
+static int dropHybridRule(uint32_t uid, const char *virtualPath) {
+    const size_t virtualLength = strlen(virtualPath);
+    const struct hybridDeleteHeader header = {.uid = uid, .virtualLength = virtualLength};
+    clearData();
+    if (!append(&header, sizeof(header)) || !append(virtualPath, virtualLength)) return -ENAMETOOLONG;
+    return run(COMMAND_DELETE_RULE);
+}
+
+static bool isEveryUid(struct scope scope) {
+    return scope.first == 0 && scope.last == 0 && scope.excludedFirst == 0 && scope.excludedLast == 0;
+}
+
+// Whether scope is every UID but one, the only exclusion Hybrid Mount rules can stand in for
+static bool isEveryUidButOne(struct scope scope) {
+    return scope.first == 0 && scope.last == UINT32_MAX && scope.excludedFirst != 0 &&
+           scope.excludedFirst == scope.excludedLast;
+}
+
+// Keeps the rule of the excluded UID until the one for every UID is gone, which it would fall back to
+static int dropHybridRules(uint32_t excludedUid, const char *virtualPath) {
+    const int status = dropHybridRule(EVERY_UID, virtualPath);
+    if (status != 0 && status != -ENOENT) return status;
+    const int excludedStatus = dropHybridRule(excludedUid, virtualPath);
+    return status != 0 ? status : excludedStatus;
+}
+
+// Reads the file uid finds at path
+static int statAs(uint32_t uid, const char *path, struct stat *file) {
+    const int previous = setfsuid(uid);
+    // It reports no failure, only the UID that was in place before
+    const int status = (uint32_t) setfsuid(-1) != uid ? -EPERM : stat(path, file) != 0 ? -errno : 0;
+    setfsuid(previous);
+    return status;
+}
+
+static bool isSameFile(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+// Excludes a UID by giving it a rule of its own that leads the path to the file already there. Drivers
+// before Hybrid Mount 6.2.5 report the same protocol but may serve either rule to it, and a
+// system_server that finds the patched APK removes the app, so the outcome is checked as that UID
+static int addHybridRule(struct scope scope, const char *virtualPath, const char *realPath) {
+    if (isEveryUid(scope)) return putHybridRule(EVERY_UID, virtualPath, realPath);
+    if (!isEveryUidButOne(scope)) return -EOPNOTSUPP;
+
+    const uint32_t excludedUid = scope.excludedFirst;
+    // A rule left in place would show through as the original file
+    dropHybridRules(excludedUid, virtualPath);
+    struct stat original, excluded, redirected;
+    int status = statAs(excludedUid, virtualPath, &original);
+    if (status != 0) return status;
+
+    status = putHybridRule(excludedUid, virtualPath, virtualPath);
+    if (status == 0) status = putHybridRule(EVERY_UID, virtualPath, realPath);
+    if (status == 0) status = statAs(excludedUid, virtualPath, &excluded);
+    if (status == 0) status = statAs(getuid(), virtualPath, &redirected);
+    if (status == 0 && (!isSameFile(&original, &excluded) || isSameFile(&original, &redirected))) {
+        status = -EOPNOTSUPP;
+    }
+    if (status != 0) dropHybridRules(excludedUid, virtualPath);
+    return status;
+}
+
+static int deleteHybridRule(struct scope scope, const char *virtualPath) {
+    if (isEveryUid(scope)) return dropHybridRule(EVERY_UID, virtualPath);
+    if (!isEveryUidButOne(scope)) return -EOPNOTSUPP;
+    return dropHybridRules(scope.excludedFirst, virtualPath);
+}
+
 static int addRule(struct scope scope, const char *virtualPath, const char *realPath) {
+    if (driver == &HYBRID_MOUNT) return report(addHybridRule(scope, virtualPath, realPath));
     const size_t virtualLength = strlen(virtualPath), realLength = strlen(realPath);
     const struct ruleHeader header = {
             .scope = scope, .virtualLength = virtualLength, .realLength = realLength
     };
+    clearData();
     if (!append(&header, sizeof(header)) || !append(virtualPath, virtualLength) ||
         !append(realPath, realLength)) {
         return report(-ENAMETOOLONG);
@@ -115,8 +256,10 @@ static int addRule(struct scope scope, const char *virtualPath, const char *real
 }
 
 static int deleteRule(struct scope scope, const char *virtualPath) {
+    if (driver == &HYBRID_MOUNT) return report(deleteHybridRule(scope, virtualPath));
     const size_t virtualLength = strlen(virtualPath);
     const struct deleteHeader header = {.scope = scope, .virtualLength = virtualLength};
+    clearData();
     if (!append(&header, sizeof(header)) || !append(virtualPath, virtualLength)) {
         return report(-ENAMETOOLONG);
     }
@@ -151,6 +294,23 @@ static void printRule(const struct ruleHeader *rule, const char *paths) {
     printf("\n");
 }
 
+// Reads the header of the next rule in the list at bytes into rule and returns its size, or 0
+static size_t readRuleHeader(const char *bytes, size_t available, struct ruleHeader *rule) {
+    if (driver == &NOMOUNT) {
+        if (available < sizeof(*rule)) return 0;
+        memcpy(rule, bytes, sizeof(*rule));
+        return sizeof(*rule);
+    }
+    struct hybridRuleHeader header;
+    if (available < sizeof(header)) return 0;
+    memcpy(&header, bytes, sizeof(header));
+    *rule = (struct ruleHeader) {
+            .flags = header.flags, .scope = {.first = header.uid, .last = header.uid},
+            .virtualLength = header.virtualLength, .realLength = header.realLength
+    };
+    return sizeof(header);
+}
+
 static int listRules(void) {
     uint32_t cursor = 0;
     do {
@@ -163,9 +323,9 @@ static int listRules(void) {
 
         for (size_t offset = 0; offset < payload.size;) {
             struct ruleHeader rule;
-            if (payload.size - offset < sizeof(rule)) return report(-EPROTO);
-            memcpy(&rule, payload.data + offset, sizeof(rule));
-            offset += sizeof(rule);
+            const size_t headerSize = readRuleHeader(payload.data + offset, payload.size - offset, &rule);
+            if (headerSize == 0) return report(-EPROTO);
+            offset += headerSize;
             const size_t length = (size_t) rule.virtualLength + rule.realLength;
             if (payload.size - offset < length) return report(-EPROTO);
             printRule(&rule, payload.data + offset);
@@ -253,9 +413,13 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "version") == 0) return printVersion();
-    if (argc == 3 && strcmp(argv[1], "uid") == 0 && strcmp(argv[2], "list") == 0) return listUids();
-    if (argc < 3 || strcmp(argv[1], "rule") != 0) return usage();
+    const bool isVersion = argc == 2 && strcmp(argv[1], "version") == 0;
+    const bool isUidList = argc == 3 && strcmp(argv[1], "uid") == 0 && strcmp(argv[2], "list") == 0;
+    if (!isVersion && !isUidList && (argc < 3 || strcmp(argv[1], "rule") != 0)) return usage();
+    const int status = findDriver();
+    if (status != 0) return report(status);
+    if (isVersion) return printVersion();
+    if (isUidList) return listUids();
 
     const char *action = argv[2];
     char **arguments = argv + 3;
