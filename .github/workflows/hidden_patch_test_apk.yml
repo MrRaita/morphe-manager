@@ -1,0 +1,26 @@
+name: Hidden patch test APK
+
+# Only for trying feature/hidden-patch-warning on a device, not part of the change itself
+on:
+  push:
+    branches:
+      - ci/hidden-patch-test-apk
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-build
+      - uses: ./.github/actions/unit-tests
+      - run: ./gradlew :app:lint assembleRelease -PsignAsDebug --stacktrace
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          path: app/build/outputs/apk/release/*.apk
