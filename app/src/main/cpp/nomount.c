@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/fsuid.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -32,7 +33,7 @@
 #define HYBRID_MOUNT "/data/adb/modules/hybrid_mount/hybrid-mount"
 // The NoMount protocol whose rules Hybrid Mount is made to take
 #define HYBRID_NOMOUNT_PROTOCOL 22
-// Hybrid Mount turns a command down while it runs another, which modules booting together run into
+// Hybrid Mount turns a command down while it runs another, see also queueForHybridMount
 #define HYBRID_BUSY_ATTEMPTS 20
 #define HYBRID_BUSY_WAIT_US (250 * 1000)
 
@@ -163,6 +164,13 @@ static bool finishHybridMount(FILE *output, pid_t process) {
     return WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
 }
 
+// Waits until no other nm changes rules through the CLI, as the modules of all apps do at once at
+// boot. The kernel wakes the next one as soon as this process ends, however it does
+static void queueForHybridMount(void) {
+    const int file = open(HYBRID_MOUNT, O_RDONLY | O_CLOEXEC);
+    while (file >= 0 && flock(file, LOCK_EX) != 0 && errno == EINTR) {}
+}
+
 // Runs a command that changes rules, again while Hybrid Mount is busy. It then prints nothing, while
 // a command that ran and failed prints what went wrong, which is left in result
 static int changeHybridRules(char *const arguments[], char *result, size_t resultSize) {
@@ -245,13 +253,13 @@ static int putHybridRule(uint32_t uid, const char *virtualPath, const char *real
 
 // Succeeds without a rule to remove as well
 static int dropHybridRule(uint32_t uid, const char *virtualPath) {
+    if (isHybridRuleGone(uid, virtualPath)) return 0;
     char uidText[11], result[1024];
     snprintf(uidText, sizeof(uidText), "%u", uid);
-    const int status = changeHybridRules(
+    return changeHybridRules(
             (char *[]) {HYBRID_MOUNT, "vfs", "rule", "del", (char *) virtualPath, "--uid", uidText,
                         "--json", NULL},
             result, sizeof(result));
-    return status == 0 || isHybridRuleGone(uid, virtualPath) ? 0 : status;
 }
 
 // Keeps the rule of the excluded UID until the one for every UID is gone, which it would fall back to
@@ -464,6 +472,7 @@ int main(int argc, char **argv) {
         if (arguments[i][0] != '/') return usage();
     }
 
+    if (hybrid) queueForHybridMount();
     if (count == 2 && strcmp(action, "add") == 0) {
         return hybrid ? report(addHybridRule(scope, arguments[0], arguments[1]))
                       : addRule(scope, arguments[0], arguments[1]);
